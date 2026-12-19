@@ -12,6 +12,7 @@
     "test": "node --test tests/*.test.js",
     "validate": "node scripts/validate-plugin.mjs",
     "mcp": "node src/mcp/server.js",
+    "preview": "node scripts/preview-server.mjs",
     "check": "npm run validate && npm test"
   }
 }

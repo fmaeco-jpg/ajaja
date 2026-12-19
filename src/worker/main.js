@@ -18,8 +18,11 @@ import { errorMessage, makeId, truncate } from '../shared/util.js'
 import { buildAcpSnippet, buildMcpSnippet, selectAcpProfile } from './acp-bridge.js'
 import {
   createRuntimeManager,
+  DSH_NODE_ENGINE_HINT,
+  isNodeCompatibleWithDsh,
   resolveDshHome,
   runDoctor,
+  runHeadlessChatTurn,
   scanProfiles
 } from './dsh-runtime.js'
 import { derivePatternSuggestions, registerHooks } from './hooks.js'
@@ -72,13 +75,18 @@ export default async function activate(orca) {
   let cachedScannedProfiles = []
   let cachedBinaries = {
     dsh: { name: 'dsh', found: false, path: null, version: null },
+    npx: { name: 'npx', found: false, path: null, version: null },
     dshTui: { name: 'dsh-tui', found: false, path: null, version: null },
     tmux: { name: 'tmux', found: false, path: null, version: null },
     node: { name: 'node', found: true, path: process.execPath, version: process.version }
   }
+  let cachedNodeCompatible = isNodeCompatibleWithDsh(process.version)
   let cachedDoctor = { ok: true, checks: [], checkedAt: 0 }
   let cachedWorkspaces = []
   let cachedExtensions = []
+  let chatSessionId = null
+  let chatMessages = []
+  let chatBusy = false
   let lastNotifiedAgents = new Map()
   let pollTimer = null
   let disposed = false
@@ -125,8 +133,107 @@ export default async function activate(orca) {
     }
   }
 
+  function getRunningDshWebHost() {
+    return (
+      runtime.list().find((h) => h.profile === 'web' && h.running && h.url) ?? null
+    )
+  }
+
+  function buildChatState() {
+    const webHost = getRunningDshWebHost()
+    return {
+      sessionId: chatSessionId,
+      messages: chatMessages.slice(-60),
+      busy: chatBusy,
+      nodeCompatible: cachedNodeCompatible,
+      requiredNodeRange: DSH_NODE_ENGINE_HINT,
+      dshFound: Boolean(cachedBinaries.dsh?.found),
+      npxFound: Boolean(cachedBinaries.npx?.found),
+      webUrl: webHost?.url ?? null,
+      webRunning: Boolean(webHost?.running)
+    }
+  }
+
+  async function sendChatMessage(input) {
+    const prompt = String(input?.prompt ?? '').trim()
+    if (!prompt) throw new Error('prompt is required')
+    const focused = input?.workspaceId
+      ? cachedWorkspaces.find((w) => w.id === input.workspaceId)
+      : await orchestrator.readFocusedWorkspace()
+    const wsId = input?.workspaceId || focused?.workspaceId || 'global'
+    const cwd = cachedWorkspaces.find((w) => w.id === wsId)?.path || process.cwd()
+
+    chatMessages.push({
+      id: makeId('msg'),
+      role: 'user',
+      text: prompt,
+      sessionId: chatSessionId,
+      at: Date.now()
+    })
+    chatBusy = true
+    notifyChange('chat.send.start')
+
+    try {
+      const res = await runHeadlessChatTurn({
+        prompt,
+        cwd,
+        sessionId: chatSessionId,
+        dshBinary: settings.dshBinary || DEFAULT_DSH_BINARY,
+        permissionMode: input?.permissionMode || null,
+        allowNpx: false
+      })
+      if (res.sessionId) chatSessionId = res.sessionId
+      if (res.ok) {
+        chatMessages.push({
+          id: makeId('msg'),
+          role: 'assistant',
+          text: res.answer || '(empty response)',
+          reasoning: res.reasoning || undefined,
+          sessionId: chatSessionId,
+          at: Date.now()
+        })
+      } else {
+        chatMessages.push({
+          id: makeId('msg'),
+          role: 'error',
+          text: res.error || 'dsh command failed',
+          reasoning: res.reasoning || undefined,
+          sessionId: chatSessionId,
+          at: Date.now()
+        })
+      }
+      await store.appendAudit({
+        source: 'orchestrator',
+        level: res.ok ? 'info' : 'error',
+        action: 'chat.send',
+        detail: `${res.ok ? 'ok' : 'error'}: ${truncate(prompt, 70)}`
+      })
+    } finally {
+      chatBusy = false
+      notifyChange('chat.send.done')
+    }
+    return buildChatState()
+  }
+
+  function resetChatSession() {
+    chatSessionId = null
+    chatMessages = []
+    chatBusy = false
+    notifyChange('chat.reset')
+    return buildChatState()
+  }
+
+  async function ensureDshWeb(input = {}) {
+    return startProfile({ profile: 'web', workspaceId: input?.workspaceId ?? null })
+  }
+
   const mobile = createMobileServer({
     getStatus: () => buildSnapshot(false),
+    getChatState: () => buildChatState(),
+    sendChat: (input) => sendChatMessage(input),
+    resetChat: () => resetChatSession(),
+    ensureDshWeb: () => ensureDshWeb({}),
+    getDshWebUrl: () => getRunningDshWebHost()?.url ?? null,
     addIdea: (input) => addIdea(input),
     draftExtension: (input) => draftExtension(input),
     dispatch: (input) => dispatchTask(input),
@@ -153,6 +260,7 @@ export default async function activate(orca) {
         mobile: mobile.status()
       })
       cachedBinaries = check.binaries
+      cachedNodeCompatible = Boolean(check.nodeCompatible)
       cachedDoctor = check.doctor
     }
   }
@@ -222,6 +330,8 @@ export default async function activate(orca) {
         platform: process.platform,
         isWindows: process.platform === 'win32',
         binaries: cachedBinaries,
+        nodeCompatible: cachedNodeCompatible,
+        requiredNodeRange: DSH_NODE_ENGINE_HINT,
         profiles,
         acpRecommendedProfile,
         acpSnippet: buildAcpSnippet({
@@ -243,6 +353,7 @@ export default async function activate(orca) {
       suggestions: derivePatternSuggestions(patternCounts),
       auditLog,
       hookStats,
+      chat: buildChatState(),
       updatedAt: Date.now()
     }
 
@@ -536,6 +647,10 @@ export default async function activate(orca) {
     await refreshRuntime(true)
     return cachedDoctor
   })
+  handle('chat.get', async () => buildChatState())
+  handle('chat.send', async (input) => sendChatMessage(input))
+  handle('chat.reset', async () => resetChatSession())
+  handle('dshWeb.ensure', async (input) => ensureDshWeb(input))
   handle('profile.start', (input) => startProfile(input))
   handle('profile.stop', (input) => stopProfile(input))
   handle('profile.stopAll', async () => {
@@ -697,6 +812,10 @@ export default async function activate(orca) {
   const regCmd = (id, fn) => {
     disposables.push(orca.commands.register(id, fn))
   }
+  regCmd('dsh.openChat', async () => {
+    const host = await ensureDshWeb({})
+    return host.url || (host.lastError ? `Error: ${host.lastError}` : 'Started DSH Web')
+  })
   regCmd('dsh.refresh', async () => {
     const snap = await buildSnapshot(true)
     return `Refreshed: ${snap.runtime.profiles.length} profiles, ${snap.agents.length} agents`

@@ -17,6 +17,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
+import { ChatTab } from './panel/chat-tab'
 import { CockpitTab } from './panel/cockpit-tab'
 import { IdeasTab } from './panel/ideas-tab'
 import { OrchestratorTab } from './panel/orchestrator-tab'
@@ -109,6 +110,9 @@ export default function Panel() {
           value={read(activeTab)}
           onChange={(val) => set(activeTab, val)}
         >
+          <Tab value="chat" label={tr('tabChat')} icon="message-square">
+            <ChatTab />
+          </Tab>
           <Tab value="cockpit" label={tr('tabCockpit')} icon="gauge">
             <CockpitTab />
           </Tab>

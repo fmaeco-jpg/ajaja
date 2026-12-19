@@ -32,6 +32,11 @@
     ],
     "commands": [
       {
+        "id": "dsh.openChat",
+        "title": "DSH Orchestrator: Start & open native DSH Web Chat",
+        "when": "global"
+      },
+      {
         "id": "dsh.refresh",
         "title": "DSH Orchestrator: Refresh runtime and profiles",
         "when": "global"

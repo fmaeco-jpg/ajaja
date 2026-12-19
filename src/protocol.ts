@@ -34,6 +34,27 @@ export interface DshProfileInfo {
   logPath: string | null
 }
 
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant' | 'error'
+  text: string
+  reasoning?: string
+  sessionId?: string | null
+  at: number
+}
+
+export interface ChatState {
+  sessionId: string | null
+  messages: ChatMessage[]
+  busy: boolean
+  nodeCompatible: boolean
+  requiredNodeRange: string
+  dshFound: boolean
+  npxFound: boolean
+  webUrl: string | null
+  webRunning: boolean
+}
+
 export interface RuntimeStatus {
   dshHome: string
   extensionRoot: string
@@ -41,10 +62,13 @@ export interface RuntimeStatus {
   isWindows: boolean
   binaries: {
     dsh: DshBinaryInfo
+    npx?: DshBinaryInfo
     dshTui: DshBinaryInfo
     tmux: DshBinaryInfo
     node: DshBinaryInfo
   }
+  nodeCompatible?: boolean
+  requiredNodeRange?: string
   profiles: DshProfileInfo[]
   acpRecommendedProfile: string | null
   acpSnippet: string
@@ -232,6 +256,7 @@ export interface StateSnapshot {
   suggestions: PatternSuggestion[]
   auditLog: AuditEntry[]
   hookStats: Record<string, { count: number; lastAt: number | null; denied: number }>
+  chat?: ChatState
   updatedAt: number
 }
 
@@ -239,6 +264,13 @@ declare module 'orca' {
   interface PluginRequests {
     'state.get': { input?: { refreshRuntime?: boolean }; output: StateSnapshot }
     'runtime.doctor': { input?: {}; output: RuntimeStatus['doctor'] }
+    'chat.get': { input?: {}; output: ChatState }
+    'chat.send': {
+      input: { prompt: string; workspaceId?: string | null; permissionMode?: string | null }
+      output: ChatState
+    }
+    'chat.reset': { input?: {}; output: ChatState }
+    'dshWeb.ensure': { input?: { workspaceId?: string | null }; output: DshProfileInfo }
     'profile.start': {
       input: { profile: string; workspaceId?: string | null; mode?: 'direct' | 'tmux' }
       output: DshProfileInfo

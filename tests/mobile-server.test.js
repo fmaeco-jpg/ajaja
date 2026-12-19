@@ -77,7 +77,69 @@ test('mobile server enforces Bearer auth, serves HTML, REST and MCP JSON-RPC', a
     const mcpBody = await mcpRes.json()
     assert.equal(mcpBody.id, 1)
     assert.match(mcpBody.result.content[0].text, /Phone Idea/)
+
+    // HEAD / and /favicon.ico return clean non-401 responses for browser previews
+    const headRes = await fetch(`${base}/`, { method: 'HEAD' })
+    assert.equal(headRes.status, 200)
+    const favRes = await fetch(`${base}/favicon.ico`)
+    assert.equal(favRes.status, 204)
   } finally {
     await srv.stop()
+  }
+})
+
+test('mobile server reverse-proxies /dsh/ to running native dsh web server and supports allowIframe', async () => {
+  const http = await import('node:http')
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'set-cookie': 'dsh_sess=abc; HttpOnly; Path=/'
+    })
+    res.end(JSON.stringify({ upstreamPath: req.url }))
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upPort = upstream.address().port
+
+  const srv = createMobileServer({
+    getStatus: async () => ({ runtime: { profiles: [] }, extensions: [], ideas: [], agents: [] }),
+    getDshWebUrl: async () => `http://127.0.0.1:${upPort}/?token=demo`,
+    getChatState: async () => ({ sessionId: 's-1', messages: [], busy: false, dshFound: true, webRunning: true, webUrl: `http://127.0.0.1:${upPort}` }),
+    sendChat: async ({ prompt }) => ({ sessionId: 's-1', messages: [{ id: '1', role: 'user', text: prompt }], busy: false }),
+    resetChat: async () => ({ sessionId: null, messages: [], busy: false }),
+    addIdea: async (x) => x,
+    draftExtension: async (x) => x,
+    dispatch: async (x) => x,
+    startProfile: async (p) => ({ name: p, running: true }),
+    stopProfile: async () => ({ stopped: true }),
+    approveExtension: async (id) => ({ id }),
+    rejectExtension: async (id) => ({ id }),
+    rollbackExtension: async (id) => ({ id })
+  })
+
+  const status = await srv.start({ host: '127.0.0.1', port: 0, token: 'tok-xyz', allowIframe: true })
+  const base = status.urls[0]
+  try {
+    const htmlRes = await fetch(`${base}/`)
+    const csp = htmlRes.headers.get('content-security-policy') || ''
+    assert.ok(!csp.includes("frame-ancestors 'none'"))
+
+    const proxyRes = await fetch(`${base}/dsh/api/ping`)
+    assert.equal(proxyRes.status, 200)
+    const setCookie = proxyRes.headers.get('set-cookie') || ''
+    assert.match(setCookie, /Path=\/dsh\//i)
+    const proxied = await proxyRes.json()
+    assert.equal(proxied.upstreamPath, '/api/ping')
+
+    const chatRes = await fetch(`${base}/api/chat/send`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-xyz', 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Hi DSH' })
+    })
+    assert.equal(chatRes.status, 200)
+    const chatBody = await chatRes.json()
+    assert.equal(chatBody.messages[0].text, 'Hi DSH')
+  } finally {
+    await srv.stop()
+    await new Promise((r) => upstream.close(r))
   }
 })

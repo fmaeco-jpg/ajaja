@@ -13,7 +13,309 @@ import { errorMessage, slugify } from '../shared/util.js'
 const execFileAsync = promisify(execFile)
 const URL_RE = /(?:dsh web:\s*|Local:\s*|Listening on\s*)(https?:\/\/[^\s"'<>]+)/i
 const FATAL_RE =
-  /(?:dsh: (?:command )?not found|command not found|EADDRINUSE|address already in use|Cannot find module|ERR_MODULE_NOT_FOUND)/i
+  /(?:dsh: (?:command )?not found|command not found|EADDRINUSE|address already in use|Cannot find module|ERR_MODULE_NOT_FOUND|managed exclusively by the Electron application)/i
+
+/** Minimum Node.js version range declared by `@deepseek-ai/dsh@0.3.0-rc.4`. */
+export const DSH_NODE_ENGINE_HINT = '^24.22.3 || >=26.13.1'
+
+/**
+ * Checks whether a Node.js version string satisfies `@deepseek-ai/dsh` (`^24.22.3 || >=26.13.1`).
+ * @param {string | null | undefined} version
+ */
+export function isNodeCompatibleWithDsh(version) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? ''))
+  if (!m) return false
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  if (major === 24) {
+    return minor > 22 || (minor === 22 && patch >= 3)
+  }
+  if (major > 26) return true
+  if (major === 26) {
+    return minor > 13 || (minor === 13 && patch >= 1)
+  }
+  return false
+}
+
+/**
+ * Resolves how to launch native `dsh` (`dsh` binary, or `npx -y @deepseek-ai/dsh` fallback).
+ * @param {string} dshBinary
+ * @param {{ allowNpx?: boolean }} [opts]
+ */
+export async function resolveDshLaunch(dshBinary = 'dsh', opts = {}) {
+  const dsh = await detectBinary(dshBinary || 'dsh')
+  if (dsh.found && dsh.path) {
+    return {
+      ok: true,
+      source: 'binary',
+      command: dsh.path,
+      prefixArgs: [],
+      display: dsh.path,
+      version: dsh.version
+    }
+  }
+  if (opts.allowNpx !== false) {
+    const npx = await detectBinary(process.platform === 'win32' ? 'npx.cmd' : 'npx')
+    if (npx.found && npx.path) {
+      return {
+        ok: true,
+        source: 'npx',
+        command: npx.path,
+        prefixArgs: ['-y', '@deepseek-ai/dsh'],
+        display: 'npx -y @deepseek-ai/dsh',
+        version: npx.version
+      }
+    }
+  }
+  return {
+    ok: false,
+    source: 'missing',
+    command: dshBinary || 'dsh',
+    prefixArgs: [],
+    display: dshBinary || 'dsh',
+    version: null
+  }
+}
+
+/**
+ * Parses a single NDJSON line emitted by `dsh --profile headless --json`.
+ * @param {string} line
+ */
+export function parseHeadlessJsonLine(line) {
+  const trimmed = String(line ?? '').trim()
+  if (!trimmed.startsWith('{')) return null
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Extracts text delta / final answer from a `dsh --profile headless --json` event object.
+ * Tolerates minor schema variations across developer-preview `dsh` releases.
+ * @param {any} evt
+ */
+export function extractHeadlessEventInfo(evt) {
+  if (!evt || typeof evt !== 'object') return {}
+  const out = {}
+  const type = String(evt.type ?? evt.event ?? evt.kind ?? '').toLowerCase()
+  if (typeof evt.sessionId === 'string' && evt.sessionId) out.sessionId = evt.sessionId
+  if (typeof evt.session_id === 'string' && evt.session_id) out.sessionId = evt.session_id
+  if (typeof evt.session?.id === 'string' && evt.session.id) out.sessionId = evt.session.id
+  if (typeof evt.error === 'string' && evt.error) out.error = evt.error
+  if (typeof evt.error?.message === 'string' && evt.error.message) out.error = evt.error.message
+  if (type.includes('reasoning') || type.includes('thinking')) {
+    const r = evt.delta ?? evt.text ?? evt.content
+    if (typeof r === 'string' && r) out.reasoning = r
+  } else if (
+    type === 'text' ||
+    type === 'text_delta' ||
+    type === 'assistant_delta' ||
+    type === 'message_delta' ||
+    type === 'delta'
+  ) {
+    const t = evt.delta ?? evt.text ?? evt.content
+    if (typeof t === 'string' && t) out.delta = t
+  } else if (
+    type === 'final' ||
+    type === 'result' ||
+    type === 'answer' ||
+    type === 'assistant' ||
+    type === 'done' ||
+    type === 'message'
+  ) {
+    const t =
+      evt.answer ??
+      evt.text ??
+      evt.final ??
+      evt.output ??
+      (typeof evt.message?.content === 'string' ? evt.message.content : undefined) ??
+      (typeof evt.content === 'string' ? evt.content : undefined)
+    if (typeof t === 'string' && t) out.final = t
+  }
+  return out
+}
+
+/**
+ * Runs a real native one-shot or resumable chat turn via `dsh --profile headless --json`.
+ * Never fabricates AI responses: returns explicit error details if `dsh` fails or is absent.
+ */
+export async function runHeadlessChatTurn({
+  prompt,
+  cwd = process.cwd(),
+  sessionId = null,
+  dshBinary = 'dsh',
+  permissionMode = null,
+  allowNpx = false,
+  timeoutMs = 120_000,
+  env = {},
+  onEvent = null
+}) {
+  const cleanPrompt = String(prompt ?? '').trim()
+  if (!cleanPrompt) {
+    return {
+      ok: false,
+      sessionId,
+      answer: '',
+      reasoning: '',
+      events: [],
+      exitCode: null,
+      error: 'Prompt is empty'
+    }
+  }
+
+  const launch = await resolveDshLaunch(dshBinary, { allowNpx })
+  if (!launch.ok) {
+    return {
+      ok: false,
+      sessionId,
+      answer: '',
+      reasoning: '',
+      events: [],
+      exitCode: null,
+      error: `Native dsh CLI "${dshBinary}" not found on PATH. Install with: npm i -g @deepseek-ai/dsh (requires Node ${DSH_NODE_ENGINE_HINT})`
+    }
+  }
+
+  const args = [...launch.prefixArgs, '--profile', 'headless', '--json']
+  if (sessionId) args.push('--session-id', String(sessionId))
+  if (permissionMode) args.push('--permission-mode', String(permissionMode))
+  args.push('-')
+
+  return new Promise((resolve) => {
+    let settled = false
+    let stdoutBuf = ''
+    let rawPlain = ''
+    let deltaText = ''
+    let finalText = ''
+    let reasoning = ''
+    let detectedSessionId = sessionId || null
+    let lastError = null
+    const events = []
+
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+
+    let child
+    try {
+      child = spawn(launch.command, args, {
+        cwd,
+        env: { ...process.env, ...env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      })
+    } catch (err) {
+      finish({
+        ok: false,
+        sessionId: detectedSessionId,
+        answer: '',
+        reasoning: '',
+        events,
+        exitCode: null,
+        error: errorMessage(err)
+      })
+      return
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // Ignore
+      }
+      finish({
+        ok: false,
+        sessionId: detectedSessionId,
+        answer: finalText || deltaText || rawPlain.trim(),
+        reasoning: reasoning.trim(),
+        events,
+        exitCode: null,
+        error: `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for dsh`
+      })
+    }, timeoutMs)
+    timer.unref?.()
+
+    const handleLine = (line) => {
+      const evt = parseHeadlessJsonLine(line)
+      if (!evt) {
+        if (line.trim()) rawPlain += `${line}\n`
+        return
+      }
+      events.push(evt)
+      const info = extractHeadlessEventInfo(evt)
+      if (info.sessionId) detectedSessionId = info.sessionId
+      if (info.reasoning) reasoning += info.reasoning
+      if (info.delta) deltaText += info.delta
+      if (info.final) finalText = info.final
+      if (info.error) lastError = info.error
+      if (onEvent) {
+        try {
+          onEvent(evt, info)
+        } catch {
+          // Ignore listener failure
+        }
+      }
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8')
+      let nl
+      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nl)
+        stdoutBuf = stdoutBuf.slice(nl + 1)
+        handleLine(line)
+      }
+    })
+
+    let stderrText = ''
+    child.stderr?.on('data', (chunk) => {
+      const text = chunk.toString('utf8')
+      stderrText += text
+      reasoning += text.replace(/^dsh:\s*reasoning:\s*/i, '')
+    })
+
+    child.on('error', (err) => {
+      finish({
+        ok: false,
+        sessionId: detectedSessionId,
+        answer: '',
+        reasoning: reasoning.trim(),
+        events,
+        exitCode: null,
+        error: errorMessage(err)
+      })
+    })
+
+    child.on('close', (code) => {
+      if (stdoutBuf.trim()) handleLine(stdoutBuf)
+      const answer = (finalText || deltaText || rawPlain).trim()
+      const cleanErr =
+        lastError ||
+        (code !== 0 ? stderrText.trim() || `dsh exited with code ${code}` : null)
+      finish({
+        ok: code === 0 && !lastError,
+        sessionId: detectedSessionId,
+        answer,
+        reasoning: reasoning.trim(),
+        events,
+        exitCode: code,
+        error: cleanErr
+      })
+    })
+
+    try {
+      child.stdin?.end(cleanPrompt)
+    } catch {
+      // Child may exit early
+    }
+  })
+}
 
 /**
  * Resolves `$DSH_HOME` with fallback to `~/.dsh`.
@@ -272,9 +574,18 @@ export function createRuntimeManager({ extensionRoot, dshBinary = 'dsh' }) {
     }
   }
 
-  function buildLaunchArgs(profile) {
-    if (profile === 'web') return ['web', '--no-open', '--port', '0']
-    return ['--profile', profile, '--no-open', '--port', '0']
+  function buildLaunchArgs(profile, opts = {}) {
+    const args = profile === 'web' ? ['web', '--no-open', '--port', '0'] : ['--profile', profile, '--no-open', '--port', '0']
+    if (profile === 'web') {
+      if (opts.publicUrl) args.push('--public-url', String(opts.publicUrl))
+      if (Array.isArray(opts.trustedHosts)) {
+        for (const host of opts.trustedHosts) {
+          const clean = String(host ?? '').trim()
+          if (clean) args.push('--trusted-host', clean)
+        }
+      }
+    }
+    return args
   }
 
   async function start({
@@ -283,11 +594,38 @@ export function createRuntimeManager({ extensionRoot, dshBinary = 'dsh' }) {
     cwd = process.cwd(),
     mode = 'direct',
     commandOverride = null,
+    publicUrl = null,
+    trustedHosts = [],
+    allowNpx = false,
     env = {}
   }) {
     const key = hostKey(workspaceId, profile)
     const existing = hosts.get(key)
     if (existing?.running) return serializeHost(existing)
+
+    // Official dsh CLI explicitly refuses to boot the Electron-owned "desktop" profile.
+    if (String(profile ?? '').toLowerCase() === 'desktop' && !commandOverride) {
+      const entry = {
+        key,
+        workspaceId,
+        profile,
+        mode: 'direct',
+        running: false,
+        pid: null,
+        sessionName: null,
+        url: null,
+        startedAt: Date.now(),
+        lastActivityAt: Date.now(),
+        lastError:
+          'Profile "desktop" is managed exclusively by the DSH Electron app. Use profile "web" for the native browser/Orca chat UI.',
+        logPath: null,
+        lines: [],
+        child: null,
+        logStream: null
+      }
+      hosts.set(key, entry)
+      return serializeHost(entry)
+    }
 
     const effectiveMode =
       mode === 'tmux' && process.platform !== 'win32' ? 'tmux' : 'direct'
@@ -298,12 +636,17 @@ export function createRuntimeManager({ extensionRoot, dshBinary = 'dsh' }) {
       `dsh-${slugify(profile)}-${createHash('sha1').update(workspaceId).digest('hex').slice(0, 8)}.log`
     )
 
-    const [cmd, args] = commandOverride
-      ? (() => {
-          const parts = splitCommand(commandOverride)
-          return [parts[0], parts.slice(1)]
-        })()
-      : [binaryName, buildLaunchArgs(profile)]
+    let cmd
+    let args
+    if (commandOverride) {
+      const parts = splitCommand(commandOverride)
+      cmd = parts[0]
+      args = parts.slice(1)
+    } else {
+      const launch = await resolveDshLaunch(binaryName, { allowNpx })
+      cmd = launch.command
+      args = [...launch.prefixArgs, ...buildLaunchArgs(profile, { publicUrl, trustedHosts })]
+    }
 
     const entry = {
       key,
@@ -540,8 +883,9 @@ export function createRuntimeManager({ extensionRoot, dshBinary = 'dsh' }) {
  * Runs diagnostics across binaries, $DSH_HOME, profiles and mobile bridge configuration.
  */
 export async function runDoctor({ dshHome, extensionRoot, dshBinary = 'dsh', mobile }) {
-  const [dsh, dshTui, tmux, node] = await Promise.all([
+  const [dsh, npx, dshTui, tmux, node] = await Promise.all([
     detectBinary(dshBinary),
+    detectBinary(process.platform === 'win32' ? 'npx.cmd' : 'npx'),
     detectBinary('dsh-tui'),
     process.platform === 'win32'
       ? Promise.resolve({ name: 'tmux', found: false, path: null, version: null })
@@ -549,13 +893,23 @@ export async function runDoctor({ dshHome, extensionRoot, dshBinary = 'dsh', mob
     detectBinary(process.execPath || 'node', ['-v'])
   ])
 
+  const nodeVersion = node.version ?? process.version
+  const nodeCompatible = isNodeCompatibleWithDsh(nodeVersion)
+
   const checks = []
   checks.push({
     name: 'dsh CLI',
     status: dsh.found ? 'ok' : 'warn',
     detail: dsh.found
       ? `${dsh.path}${dsh.version ? ` (${dsh.version})` : ''}`
-      : `Binary "${dshBinary}" not found on PATH. Install with: npm i -g @deepseek-ai/dsh`
+      : `Binary "${dshBinary}" not found on PATH. Install with: npm i -g @deepseek-ai/dsh (or run: npx @deepseek-ai/dsh web)`
+  })
+  checks.push({
+    name: 'npx fallback',
+    status: npx.found ? 'ok' : 'warn',
+    detail: npx.found
+      ? `${npx.path}${npx.version ? ` (${npx.version})` : ''} — can launch @deepseek-ai/dsh`
+      : 'npx not found on PATH.'
   })
   checks.push({
     name: 'dsh-tui (Orca native agent)',
@@ -565,9 +919,11 @@ export async function runDoctor({ dshHome, extensionRoot, dshBinary = 'dsh', mob
       : 'Optional: install @deepseek-harness-tui/dsh-tui for Orca built-in agent menu.'
   })
   checks.push({
-    name: 'Node.js',
-    status: node.found ? 'ok' : 'error',
-    detail: node.version ?? process.version
+    name: 'Node.js (DSH compatibility)',
+    status: node.found && nodeCompatible ? 'ok' : node.found ? 'warn' : 'error',
+    detail: nodeCompatible
+      ? `${nodeVersion} (satisfies ${DSH_NODE_ENGINE_HINT})`
+      : `${nodeVersion} — @deepseek-ai/dsh requires ${DSH_NODE_ENGINE_HINT}`
   })
   checks.push({
     name: 'tmux (optional Unix mode)',
@@ -613,7 +969,9 @@ export async function runDoctor({ dshHome, extensionRoot, dshBinary = 'dsh', mob
 
   const ok = !checks.some((c) => c.status === 'error')
   return {
-    binaries: { dsh, dshTui, tmux, node },
+    binaries: { dsh, npx, dshTui, tmux, node },
+    nodeCompatible,
+    requiredNodeRange: DSH_NODE_ENGINE_HINT,
     doctor: { ok, checks, checkedAt: Date.now() }
   }
 }
