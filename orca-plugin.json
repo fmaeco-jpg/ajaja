@@ -1,0 +1,264 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "dsh-orchestrator",
+  "name": "DSH Orchestrator",
+  "version": "0.1.0",
+  "description": "Run DeepSeek Harness (dsh) across macOS, Linux and Windows as a self-extending orchestrator and mobile-ready Orca companion with approval-gated Cordis plugins, skills, rules, automations and MCP.",
+  "license": "MIT",
+  "repository": "https://github.com/fmaeco-jpg/ajaja",
+  "engines": {
+    "orca": ">=1.4.260"
+  },
+  "pluginApi": 1,
+  "main": "src/worker/main.js",
+  "contributes": {
+    "panels": [
+      {
+        "id": "cockpit",
+        "title": "DSH Orchestrator",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      },
+      {
+        "id": "companion",
+        "title": "DSH Companion",
+        "icon": "globe",
+        "entry": "src/companion/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "dsh.refresh",
+        "title": "DSH Orchestrator: Refresh runtime and profiles",
+        "when": "global"
+      },
+      {
+        "id": "dsh.startWeb",
+        "title": "DSH Orchestrator: Start web host for active project",
+        "when": "workspace"
+      },
+      {
+        "id": "dsh.stopProject",
+        "title": "DSH Orchestrator: Stop project hosts",
+        "when": "workspace"
+      },
+      {
+        "id": "dsh.stopAll",
+        "title": "DSH Orchestrator: Stop all hosts",
+        "when": "global"
+      },
+      {
+        "id": "dsh.toggleMobileBridge",
+        "title": "DSH Orchestrator: Toggle mobile/Android bridge",
+        "when": "global"
+      },
+      {
+        "id": "dsh.doctor",
+        "title": "DSH Orchestrator: Run diagnostics",
+        "when": "global"
+      },
+      {
+        "id": "dsh.exportState",
+        "title": "DSH Orchestrator: Sync shared MCP state snapshot",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dsh.refresh",
+        "key": "Mod+Alt+D",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "workspace.create.after",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
+      },
+      {
+        "event": "editor.save.before",
+        "onError": "pass"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "dsh-status",
+        "text": "DSH",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "DeepSeek Harness Orchestrator",
+        "alignment": "right",
+        "command": "dsh.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "dshHome",
+        "title": "DSH Home",
+        "description": "Path to DeepSeek Harness home directory. Leave empty for $DSH_HOME or ~/.dsh.",
+        "type": "string",
+        "placeholder": "~/.dsh",
+        "default": ""
+      },
+      {
+        "key": "dshBinary",
+        "title": "DSH CLI command",
+        "description": "Executable name or full path to the DeepSeek Harness CLI.",
+        "type": "string",
+        "default": "dsh"
+      },
+      {
+        "key": "defaultProfile",
+        "title": "Default profile",
+        "description": "Profile started when launching DSH Web from the command palette.",
+        "type": "string",
+        "default": "web"
+      },
+      {
+        "key": "processMode",
+        "title": "Process mode",
+        "description": "Cross-platform direct spawns DSH directly (Windows/macOS/Linux). tmux uses detached tmux sessions on Unix.",
+        "type": "string",
+        "enum": ["direct", "tmux"],
+        "enumLabels": ["Direct (cross-platform)", "tmux (macOS/Linux)"],
+        "default": "direct"
+      },
+      {
+        "key": "autoStopSeconds",
+        "title": "Idle auto-stop (seconds)",
+        "description": "Stop idle hosts automatically after this many seconds without activity. 0 disables auto-stop.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 3600,
+        "default": 0
+      },
+      {
+        "key": "extensionRoot",
+        "title": "Orchestrator data root",
+        "description": "Directory for managed extensions, snapshots, logs and MCP shared state. Leave empty for ~/.dsh-orchestrator.",
+        "type": "string",
+        "placeholder": "~/.dsh-orchestrator",
+        "default": ""
+      },
+      {
+        "key": "approvalPolicy",
+        "title": "Self-extension policy",
+        "description": "How DSH handles self-generated plugins, skills, rules and automations.",
+        "type": "string",
+        "enum": ["draft-approve", "strict"],
+        "enumLabels": ["Auto-draft, approve activation", "Confirm every step"],
+        "default": "draft-approve"
+      },
+      {
+        "key": "enableHooks",
+        "title": "Enable Orca lifecycle hooks",
+        "description": "Observe workspace, agent and tool events for orchestration insights and pattern suggestions.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "injectContextHook",
+        "title": "Inject active rules into local agent prompts",
+        "description": "Prepends approved active rule summaries to orchestrated agent prompts (non-SSH/WSL only).",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default orchestration agent",
+        "description": "Agent ID used when dispatching tasks or automations from the orchestrator.",
+        "type": "string",
+        "default": "dsh"
+      },
+      {
+        "key": "mobileBridgeEnabled",
+        "title": "Enable mobile/Android web bridge",
+        "description": "Starts a token-authenticated HTTP companion UI, SSE feed and MCP endpoint for phones and browsers.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "mobileBridgeHost",
+        "title": "Mobile bridge bind address",
+        "description": "Use 127.0.0.1 for local-only access or 0.0.0.0 to reach it from Android over LAN/Tailscale.",
+        "type": "string",
+        "enum": ["127.0.0.1", "0.0.0.0"],
+        "enumLabels": ["Local only (127.0.0.1)", "LAN / Tailscale (0.0.0.0)"],
+        "default": "127.0.0.1"
+      },
+      {
+        "key": "mobileBridgePort",
+        "title": "Mobile bridge port",
+        "description": "TCP port for the mobile web companion and Streamable HTTP MCP endpoint.",
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 65535,
+        "default": 47831
+      },
+      {
+        "key": "notifyOnExtensionDraft",
+        "title": "Notify on pending extension drafts",
+        "description": "Show a desktop/mobile notification when a self-extension draft awaits approval.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnAgentWaiting",
+        "title": "Notify when an agent waits for input",
+        "description": "Forward waiting/blocked agent transitions as Orca notifications (mirrored to mobile).",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:read" },
+    { "kind": "terminal:send" },
+    { "kind": "history:read" },
+    { "kind": "automation:read" },
+    { "kind": "automation:write" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" }
+  ]
+}

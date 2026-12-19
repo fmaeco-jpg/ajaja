@@ -1,0 +1,595 @@
+// Self-extension engine for DSH Orchestrator.
+// Generates real artifacts (Cordis DSH plugin, SKILL.md, AGENTS.md rule, Orca automation, Orca panel),
+// performs static safety scanning, enforces draft -> approve -> active lifecycle with versioned rollback.
+
+import { createHash } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { EXTENSION_KINDS, MAX_EXTENSION_REVISIONS } from '../shared/constants.js'
+import { bumpPatch, isSafeRelativePath, makeId, slugify, truncate } from '../shared/util.js'
+
+const SAFETY_RULES = [
+  {
+    code: 'dynamic-eval',
+    severity: 'error',
+    re: /\b(?:eval|new\s+Function)\s*\(/,
+    message: 'Dynamic eval/Function detected — blocked by Orca sandbox and safety policy.'
+  },
+  {
+    code: 'destructive-rm',
+    severity: 'error',
+    re: /\brm\s+-rf\s+(?:\/|~|\$HOME|\*)/i,
+    message: 'Potentially destructive filesystem wipe command detected.'
+  },
+  {
+    code: 'hardcoded-secret',
+    severity: 'error',
+    re: /\b(?:sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|xox[baprs]-[a-zA-Z0-9-]{15,})\b/,
+    message: 'Possible hardcoded API token or credential detected.'
+  },
+  {
+    code: 'child-process-shell',
+    severity: 'warn',
+    re: /\b(?:execSync|exec)\s*\(|shell\s*:\s*true/,
+    message: 'Shell execution detected — prefer execFile with explicit argument arrays.'
+  },
+  {
+    code: 'network-fetch',
+    severity: 'info',
+    re: /\b(?:fetch|https?\.request|XMLHttpRequest|WebSocket)\b/,
+    message: 'Network access detected — verify endpoints and avoid tracking or telemetry.'
+  },
+  {
+    code: 'env-read',
+    severity: 'info',
+    re: /process\.env\./,
+    message: 'Environment variable access detected — keep secrets in Orca secrets store.'
+  }
+]
+
+/**
+ * Computes a deterministic SHA-256 hash over an extension's file set.
+ * @param {{ path: string; content: string }[]} files
+ */
+export function hashFiles(files) {
+  const hash = createHash('sha256')
+  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path))
+  for (const file of sorted) {
+    hash.update(file.path)
+    hash.update('\0')
+    hash.update(file.content)
+    hash.update('\0')
+  }
+  return hash.digest('hex')
+}
+
+/**
+ * Scans generated extension files for safety, policy and path-traversal issues.
+ * @param {{ path: string; content: string }[]} files
+ * @param {string} kind
+ */
+export function scanExtensionFiles(files, kind) {
+  const findings = []
+  let score = 100
+
+  if (!EXTENSION_KINDS.includes(kind)) {
+    findings.push({
+      severity: 'error',
+      code: 'invalid-kind',
+      file: '',
+      message: `Unsupported extension kind: ${kind}`
+    })
+    score -= 40
+  }
+
+  if (!Array.isArray(files) || files.length === 0) {
+    findings.push({
+      severity: 'error',
+      code: 'empty-files',
+      file: '',
+      message: 'Extension contains no files.'
+    })
+    return { ok: false, score: 0, findings }
+  }
+
+  for (const file of files) {
+    if (!isSafeRelativePath(file.path)) {
+      findings.push({
+        severity: 'error',
+        code: 'unsafe-path',
+        file: file.path,
+        message: `Refused unsafe relative path: ${file.path}`
+      })
+      score -= 50
+      continue
+    }
+
+    const content = String(file.content ?? '')
+    for (const rule of SAFETY_RULES) {
+      if (rule.re.test(content)) {
+        findings.push({
+          severity: rule.severity,
+          code: rule.code,
+          file: file.path,
+          message: rule.message
+        })
+        if (rule.severity === 'error') score -= 35
+        else if (rule.severity === 'warn') score -= 12
+        else score -= 2
+      }
+    }
+
+    if (file.path.endsWith('.json')) {
+      try {
+        JSON.parse(content)
+      } catch (err) {
+        findings.push({
+          severity: 'error',
+          code: 'invalid-json',
+          file: file.path,
+          message: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`
+        })
+        score -= 30
+      }
+    }
+  }
+
+  score = Math.max(0, Math.min(100, score))
+  const ok = !findings.some((f) => f.severity === 'error')
+  return { ok, score, findings }
+}
+
+/**
+ * Generates concrete, working artifact files for the requested extension kind.
+ */
+export function generateExtensionFiles({
+  slug,
+  name,
+  kind,
+  instruction,
+  description,
+  projectName = null,
+  version = '0.1.0',
+  schedule = '0 9 * * 1-5',
+  agent = 'dsh'
+}) {
+  const safeDesc = description || truncate(instruction, 140)
+  const cleanInstruction = String(instruction ?? '').trim() || `Custom ${kind} for ${name}`
+  const projectNote = projectName ? `Project: ${projectName}\n` : ''
+
+  if (kind === 'dsh-plugin') {
+    const pkg = {
+      name: `dsh-plugin-${slug}`,
+      version,
+      type: 'module',
+      description: safeDesc,
+      main: 'index.mjs',
+      keywords: ['dsh-plugin', 'cordis', 'orca-generated'],
+      license: 'MIT'
+    }
+    const indexCode = `// DeepSeek Harness (Cordis) plugin: ${name}
+// Generated by DSH Orchestrator (v${version})
+// ${projectNote.trim() || 'Scope: global'}
+// Instruction: ${cleanInstruction.replace(/\r?\n/g, ' ')}
+
+export const name = '${slug}'
+
+export const inject = []
+
+/**
+ * @param {any} ctx Cordis plugin context provided by DeepSeek Harness
+ * @param {Record<string, any>} config
+ */
+export function apply(ctx, config = {}) {
+  const state = {
+    enabled: config.enabled !== false,
+    version: '${version}',
+    instruction: ${JSON.stringify(cleanInstruction)}
+  }
+
+  if (ctx?.logger?.info) {
+    ctx.logger.info('[dsh-plugin:${slug}] loaded v' + state.version)
+  }
+
+  // Register custom tool/command hooks when the host runtime exposes them.
+  if (typeof ctx?.command === 'function') {
+    ctx.command('${slug}', ${JSON.stringify(safeDesc)}).action(() => ({
+      ok: true,
+      plugin: '${slug}',
+      version: state.version,
+      instruction: state.instruction
+    }))
+  }
+
+  return () => {
+    if (ctx?.logger?.info) {
+      ctx.logger.info('[dsh-plugin:${slug}] disposed')
+    }
+  }
+}
+`
+    const patch = {
+      plugin: `dsh-plugin-${slug}`,
+      version,
+      enabled: true,
+      config: {
+        project: projectName,
+        source: 'dsh-orchestrator'
+      }
+    }
+    const readme = `# ${name} (DSH Cordis Plugin)
+
+${safeDesc}
+
+- **Version:** ${version}
+- **Type:** DeepSeek Harness Cordis plugin
+${projectName ? `- **Project:** ${projectName}\n` : ''}
+## Instruction
+
+${cleanInstruction}
+
+## Tests
+
+\`\`\`bash
+node --test tests/plugin.test.mjs
+\`\`\`
+`
+    const testCode = `import assert from 'node:assert/strict'
+import test from 'node:test'
+import { apply, name } from '../index.mjs'
+
+test('${slug} exposes name and lifecycle', () => {
+  assert.equal(name, '${slug}')
+  const dispose = apply({ logger: { info() {} } })
+  assert.equal(typeof dispose, 'function')
+  dispose()
+})
+`
+    return [
+      { path: 'package.json', content: JSON.stringify(pkg, null, 2) + '\n' },
+      { path: 'index.mjs', content: indexCode },
+      { path: 'cordis.patch.json', content: JSON.stringify(patch, null, 2) + '\n' },
+      { path: 'README.md', content: readme },
+      { path: 'tests/plugin.test.mjs', content: testCode }
+    ]
+  }
+
+  if (kind === 'skill') {
+    const skillMd = `---
+name: ${slug}
+description: ${JSON.stringify(safeDesc)}
+---
+
+# ${name}
+
+${projectNote ? `> ${projectNote.trim()}\n\n` : ''}## Purpose
+
+${cleanInstruction}
+
+## Workflow
+
+1. Inspect the active workspace context and relevant repository files before acting.
+2. Follow repository conventions, keep changes minimal and verify with tests.
+3. Report results clearly, including changed files and any follow-up ideas.
+
+## Self-Extension Notes
+
+- Generated by **DSH Orchestrator** v${version}.
+- Review before expanding permissions or adding external tool commands.
+`
+    return [{ path: `skills/${slug}/SKILL.md`, content: skillMd }]
+  }
+
+  if (kind === 'rule') {
+    const ruleMd = `<!-- dsh-orchestrator:rule:${slug}:v${version} -->
+## Rule: ${name}
+
+${projectName ? `**Scope:** ${projectName}\n\n` : ''}${cleanInstruction}
+
+### Checklist
+- Keep edits focused and covered by automated checks.
+- Respect approval gates before activating generated extensions.
+- Record reusable patterns back into the DSH Ideas inbox.
+<!-- /dsh-orchestrator:rule:${slug} -->
+`
+    return [{ path: `rules/${slug}.md`, content: ruleMd }]
+  }
+
+  if (kind === 'automation') {
+    const spec = {
+      name,
+      agent: agent || 'dsh',
+      schedule: schedule || '0 9 * * 1-5',
+      prompt: cleanInstruction,
+      projectName,
+      enabled: true,
+      version
+    }
+    const md = `# Automation: ${name}
+
+- **Agent:** \`${spec.agent}\`
+- **Schedule:** \`${spec.schedule}\`
+${projectName ? `- **Project:** ${projectName}\n` : ''}
+## Prompt
+
+${cleanInstruction}
+`
+    return [
+      { path: 'automation.json', content: JSON.stringify(spec, null, 2) + '\n' },
+      { path: 'README.md', content: md }
+    ]
+  }
+
+  // kind === 'orca-panel'
+  const manifest = {
+    manifestVersion: 2,
+    execution: 'sandboxed-ui',
+    id: slug,
+    name,
+    version,
+    description: safeDesc,
+    license: 'MIT',
+    engines: { orca: '>=1.4.246' },
+    pluginApi: 1,
+    contributes: {
+      panels: [
+        {
+          id: slug,
+          title: name,
+          icon: 'puzzle',
+          entry: 'src/panel.tsx',
+          ui: 'components'
+        }
+      ]
+    },
+    capabilities: [{ kind: 'workspace:read' }]
+  }
+  const panelCode = `import { Badge, Card, Heading, Stack, Text } from 'orca'
+
+export default function Panel() {
+  return (
+    <Stack gap="md">
+      <Heading>${name.replace(/</g, '')}</Heading>
+      <Card title="DSH Generated Extension" description="v${version}">
+        <Stack gap="sm">
+          <Badge tone="accent">${slug}</Badge>
+          <Text>${cleanInstruction.replace(/[<>{}]/g, '').replace(/\r?\n/g, ' ').slice(0, 320)}</Text>
+        </Stack>
+      </Card>
+    </Stack>
+  )
+}
+`
+  return [
+    { path: 'orca-plugin.json', content: JSON.stringify(manifest, null, 2) + '\n' },
+    { path: 'src/panel.tsx', content: panelCode },
+    {
+      path: 'README.md',
+      content: `# ${name} (Orca Plugin Scaffold)\n\n${safeDesc}\n\n${cleanInstruction}\n`
+    }
+  ]
+}
+
+/**
+ * Builds a fresh extension draft record in `pending_approval` (or `draft` under strict policy).
+ */
+export function createExtensionDraft({
+  name,
+  kind,
+  instruction,
+  description,
+  projectName = null,
+  projectPath = null,
+  schedule = '0 9 * * 1-5',
+  agent = 'dsh',
+  sourceIdeaId = null,
+  approvalPolicy = 'draft-approve'
+}) {
+  const slug = slugify(name)
+  const version = '0.1.0'
+  const files = generateExtensionFiles({
+    slug,
+    name: String(name).trim() || slug,
+    kind,
+    instruction,
+    description,
+    projectName,
+    version,
+    schedule,
+    agent
+  })
+  const validation = scanExtensionFiles(files, kind)
+  const hash = hashFiles(files)
+  const now = Date.now()
+  const revision = {
+    version,
+    hash,
+    createdAt: now,
+    approvedAt: null,
+    summary: truncate(instruction, 120),
+    files,
+    targetPath: null
+  }
+  return {
+    id: `${slug}-${makeId('ext').slice(-6)}`,
+    name: String(name).trim() || slug,
+    kind,
+    status: approvalPolicy === 'strict' ? 'draft' : 'pending_approval',
+    description: description || truncate(instruction, 140),
+    sourceIdeaId,
+    projectName,
+    projectPath,
+    version,
+    hash,
+    files,
+    targetPath: null,
+    automationId: null,
+    validation,
+    revisions: [revision],
+    createdAt: now,
+    updatedAt: now,
+    approvedAt: null,
+    lastError: null
+  }
+}
+
+/**
+ * Creates a new patch revision for an existing extension draft/active item.
+ * Always resets status to `pending_approval` so changes go through the approval gate.
+ */
+export function reviseExtensionRecord(record, instruction) {
+  const nextVersion = bumpPatch(record.version)
+  const slug = slugify(record.name)
+  let schedule = '0 9 * * 1-5'
+  let agent = 'dsh'
+  if (record.kind === 'automation') {
+    const autoFile = record.files.find((f) => f.path === 'automation.json')
+    if (autoFile) {
+      try {
+        const parsed = JSON.parse(autoFile.content)
+        schedule = parsed.schedule ?? schedule
+        agent = parsed.agent ?? agent
+      } catch {
+        // Use defaults
+      }
+    }
+  }
+  const files = generateExtensionFiles({
+    slug,
+    name: record.name,
+    kind: record.kind,
+    instruction,
+    description: truncate(instruction, 140),
+    projectName: record.projectName,
+    version: nextVersion,
+    schedule,
+    agent
+  })
+  const validation = scanExtensionFiles(files, record.kind)
+  const hash = hashFiles(files)
+  const now = Date.now()
+  const revision = {
+    version: nextVersion,
+    hash,
+    createdAt: now,
+    approvedAt: null,
+    summary: truncate(instruction, 120),
+    files,
+    targetPath: null
+  }
+  return {
+    ...record,
+    version: nextVersion,
+    hash,
+    files,
+    validation,
+    status: 'pending_approval',
+    revisions: [revision, ...(record.revisions ?? [])].slice(0, MAX_EXTENSION_REVISIONS),
+    updatedAt: now,
+    lastError: null
+  }
+}
+
+/**
+ * Materializes an approved extension safely into the managed registry directory
+ * (and optionally copies rule/skill files into a local project directory).
+ */
+export async function activateExtensionOnDisk({
+  extensionRoot,
+  record,
+  installIntoProject = false
+}) {
+  if (!record.validation?.ok) {
+    throw new Error('Cannot activate extension with failing safety/validation checks.')
+  }
+
+  const baseDir = path.join(extensionRoot, 'extensions', slugify(record.id))
+  const versionDir = path.join(baseDir, record.version)
+  await fs.mkdir(versionDir, { recursive: true })
+
+  for (const file of record.files) {
+    if (!isSafeRelativePath(file.path)) {
+      throw new Error(`Refused unsafe file path: ${file.path}`)
+    }
+    const target = path.join(versionDir, file.path)
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    await fs.writeFile(target, file.content, 'utf8')
+  }
+
+  // Update active pointer metadata
+  await fs.writeFile(
+    path.join(baseDir, 'active.json'),
+    JSON.stringify(
+      {
+        id: record.id,
+        name: record.name,
+        kind: record.kind,
+        version: record.version,
+        hash: record.hash,
+        versionDir,
+        activatedAt: Date.now()
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  )
+
+  // Optionally drop skill/rule artifacts directly into the target local project
+  let installedPath = versionDir
+  if (installIntoProject && record.projectPath && (record.kind === 'skill' || record.kind === 'rule')) {
+    const projectTargetBase =
+      record.kind === 'skill'
+        ? path.join(record.projectPath, '.agents')
+        : path.join(record.projectPath, '.dsh-orchestrator')
+    for (const file of record.files) {
+      if (!isSafeRelativePath(file.path)) continue
+      const dest = path.join(projectTargetBase, file.path)
+      await fs.mkdir(path.dirname(dest), { recursive: true })
+      await fs.writeFile(dest, file.content, 'utf8')
+    }
+    installedPath = projectTargetBase
+  }
+
+  return { targetPath: installedPath, versionDir }
+}
+
+/**
+ * Rolls back an extension to its previous revision (if available), re-materializing on disk.
+ */
+export async function rollbackExtensionOnDisk({ extensionRoot, record }) {
+  const revisions = Array.isArray(record.revisions) ? record.revisions : []
+  const currentIdx = revisions.findIndex((r) => r.version === record.version)
+  const targetRev =
+    currentIdx >= 0 && revisions[currentIdx + 1]
+      ? revisions[currentIdx + 1]
+      : revisions.find((r) => r.version !== record.version)
+
+  if (!targetRev) {
+    return {
+      ...record,
+      status: 'rolled_back',
+      updatedAt: Date.now()
+    }
+  }
+
+  const nextRecord = {
+    ...record,
+    version: targetRev.version,
+    hash: targetRev.hash,
+    files: targetRev.files,
+    validation: scanExtensionFiles(targetRev.files, record.kind),
+    status: 'rolled_back',
+    updatedAt: Date.now(),
+    lastError: null
+  }
+  if (nextRecord.validation.ok) {
+    const { targetPath } = await activateExtensionOnDisk({
+      extensionRoot,
+      record: nextRecord,
+      installIntoProject: false
+    })
+    nextRecord.targetPath = targetPath
+  }
+  return nextRecord
+}
