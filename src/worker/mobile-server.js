@@ -208,9 +208,10 @@ function proxyWsToDshWeb(req, socket, head, targetUrl) {
 /** Mobile-first responsive DeepSeek Harness Chat + Orchestrator companion HTML. */
 function renderMobileHtml({ title, previewToken = null }) {
   const safeTitle = escapeHtml(title)
-  const initialFallbackExpr = previewToken
-    ? JSON.stringify(String(previewToken))
-    : "''"
+  const previewTokExpr = previewToken ? JSON.stringify(String(previewToken)) : "''"
+  const authSectionStyle = previewToken ? ' style="display:none"' : ''
+  const appSectionClass = previewToken ? '' : ' class="hidden"'
+  const navSectionClass = previewToken ? '' : ' class="hidden"'
   return `<!doctype html>
 <html lang="de">
 <head>
@@ -272,14 +273,14 @@ function renderMobileHtml({ title, previewToken = null }) {
   <span id="conn" class="badge warn">Offline</span>
 </header>
 <main>
-  <section id="auth" class="card">
+  <section id="auth" class="card"${authSectionStyle}>
     <h2 style="margin:0 0 6px;font-size:16px">Pairing Token</h2>
     <p class="muted" style="margin:0 0 8px">Token aus Orca Desktop (DSH Orchestrator → Cockpit) eingeben.</p>
     <input id="tok" type="password" placeholder="Pairing Token" autocomplete="off">
     <button id="saveTok">Verbinden</button>
     <p id="authErr" class="muted" style="color:var(--danger)"></p>
   </section>
-  <section id="app" class="hidden">
+  <section id="app"${appSectionClass}>
     <div id="tab-chat"></div>
     <div id="tab-web" class="hidden"></div>
     <div id="tab-home" class="hidden"></div>
@@ -287,7 +288,7 @@ function renderMobileHtml({ title, previewToken = null }) {
     <div id="tab-ideas" class="hidden"></div>
   </section>
 </main>
-<nav id="nav" class="hidden">
+<nav id="nav"${navSectionClass}>
   <button data-tab="chat" class="active">DSH Chat</button>
   <button data-tab="web">DSH Web</button>
   <button data-tab="home">Status</button>
@@ -317,8 +318,11 @@ function renderMobileHtml({ title, previewToken = null }) {
   });
 
   const qs = new URLSearchParams(location.search);
-  let token = qs.get('token') || store.getItem('dsh_tok') || ${initialFallbackExpr};
-  if (qs.get('token')) {
+  const previewTok = ${previewTokExpr};
+  let token = previewTok || qs.get('token') || store.getItem('dsh_tok') || '';
+  if (previewTok) {
+    store.setItem('dsh_tok', previewTok);
+  } else if (qs.get('token')) {
     store.setItem('dsh_tok', token);
     try { history.replaceState(null, '', location.pathname); } catch {}
   }
@@ -778,7 +782,8 @@ export function createMobileServer(handlers) {
         }
 
         // All API, SSE and MCP endpoints require Bearer token authentication
-        if (!verifyToken(extractToken(req, reqUrl), token)) {
+        // (in explicit local preview mode with previewToken, allow direct same-origin preview access).
+        if (!previewToken && !verifyToken(extractToken(req, reqUrl), token)) {
           sendJson(res, 401, { error: 'unauthorized' })
           return
         }
