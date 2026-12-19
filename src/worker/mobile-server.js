@@ -1,11 +1,13 @@
-// Zero-dependency mobile/Android web companion + SSE live stream + REST API + Streamable HTTP MCP server.
+// Zero-dependency mobile/Android web companion + native DeepSeek Harness Chat UI
+// + HTTP/WebSocket reverse proxy (/dsh/*) + SSE live stream + REST API + Streamable HTTP MCP server.
 // Security:
 // - Binds to 127.0.0.1 by default (opt-in 0.0.0.0 for LAN / Tailscale Android pairing)
 // - Every /api/* and /mcp call requires a cryptographic Bearer token (timingSafeEqual)
-// - Mobile HTML escapes all dynamic content and uses strict CSP headers
+// - Mobile HTML escapes all dynamic content, guards localStorage in strict iframes, and uses CSP
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import { DEFAULT_MOBILE_HOST, DEFAULT_MOBILE_PORT } from '../shared/constants.js'
 import { escapeHtml, maskToken } from '../shared/util.js'
@@ -110,9 +112,106 @@ function sendJson(res, status, data) {
   res.end(payload)
 }
 
-/** Mobile-first responsive HTML companion app (works cleanly in Android browsers & Orca Mobile web tabs). */
-function renderMobileHtml({ title }) {
+/** Rewrites Set-Cookie Path=/ to Path=/dsh/ when reverse-proxying native `dsh --profile web`. */
+function rewriteProxySetCookie(cookies, mountPrefix = '/dsh/') {
+  if (!cookies) return cookies
+  const list = Array.isArray(cookies) ? cookies : [cookies]
+  return list.map((cookie) =>
+    String(cookie).replace(/;\s*Path=\/(?=;|$)/i, `; Path=${mountPrefix}`)
+  )
+}
+
+/** Parses a live `dsh web` URL into `{ hostname, port, pathAndQuery }`. */
+function parseProxyTarget(rawUrl) {
+  if (!rawUrl) return null
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:') return null
+    return {
+      origin: parsed.origin,
+      hostname: parsed.hostname,
+      port: Number(parsed.port) || 80,
+      tokenUrl: `${parsed.pathname}${parsed.search}`
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Proxies HTTP requests from `/dsh/*` to the running native `dsh --profile web` server. */
+function proxyHttpToDshWeb(req, res, targetUrl) {
+  const target = parseProxyTarget(targetUrl)
+  if (!target) {
+    sendJson(res, 503, { error: 'dsh_web_not_running' })
+    return
+  }
+  const rawPath = req.url || '/dsh/'
+  const stripped = rawPath.startsWith('/dsh') ? rawPath.slice(4) || '/' : rawPath
+  const upstreamPath = stripped.startsWith('/') ? stripped : `/${stripped}`
+  const headers = { ...req.headers }
+  // Preserve browser-facing Host so DSH Host/Origin fence sees the external authority (when trusted).
+  const upstream = http.request(
+    {
+      hostname: target.hostname,
+      port: target.port,
+      path: upstreamPath,
+      method: req.method,
+      headers
+    },
+    (up) => {
+      const outHeaders = { ...up.headers }
+      if (outHeaders['set-cookie']) {
+        outHeaders['set-cookie'] = rewriteProxySetCookie(outHeaders['set-cookie'], '/dsh/')
+      }
+      if (typeof outHeaders.location === 'string' && outHeaders.location.startsWith('/')) {
+        outHeaders.location = `/dsh${outHeaders.location}`
+      }
+      res.writeHead(up.statusCode || 502, outHeaders)
+      up.pipe(res)
+    }
+  )
+  upstream.on('error', (err) => {
+    if (!res.headersSent) {
+      sendJson(res, 502, { error: 'dsh_web_proxy_error', detail: err.message })
+    } else {
+      res.end()
+    }
+  })
+  req.pipe(upstream)
+}
+
+/** Proxies WebSocket upgrades from `/dsh/*` to the running native `dsh --profile web` server. */
+function proxyWsToDshWeb(req, socket, head, targetUrl) {
+  const target = parseProxyTarget(targetUrl)
+  if (!target) {
+    socket.destroy()
+    return
+  }
+  const rawPath = req.url || '/dsh/'
+  const stripped = rawPath.startsWith('/dsh') ? rawPath.slice(4) || '/' : rawPath
+  const upstreamPath = stripped.startsWith('/') ? stripped : `/${stripped}`
+  const upstream = net.connect(target.port, target.hostname, () => {
+    const headerLines = [`${req.method || 'GET'} ${upstreamPath} HTTP/1.1`]
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      headerLines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`)
+    }
+    headerLines.push('', '')
+    upstream.write(headerLines.join('\r\n'))
+    if (head && head.length) upstream.write(head)
+    upstream.pipe(socket)
+    socket.pipe(upstream)
+  })
+  upstream.on('error', () => socket.destroy())
+  socket.on('error', () => upstream.destroy())
+}
+
+/** Mobile-first responsive DeepSeek Harness Chat + Orchestrator companion HTML. */
+function renderMobileHtml({ title, previewToken = null }) {
   const safeTitle = escapeHtml(title)
+  const previewTokExpr = previewToken ? JSON.stringify(String(previewToken)) : "''"
+  const authSectionStyle = previewToken ? ' style="display:none"' : ''
+  const appSectionClass = previewToken ? '' : ' class="hidden"'
+  const navSectionClass = previewToken ? '' : ' class="hidden"'
   return `<!doctype html>
 <html lang="de">
 <head>
@@ -121,81 +220,262 @@ function renderMobileHtml({ title }) {
 <meta name="theme-color" content="#0f172a">
 <title>${safeTitle}</title>
 <style>
-  :root{--bg:#0b1120;--card:#111a2e;--border:#24324d;--text:#e5ecf8;--muted:#93a4c3;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--danger:#ef4444}
-  @media (prefers-color-scheme: light){:root{--bg:#f4f7fb;--card:#ffffff;--border:#d7e0ee;--text:#0f172a;--muted:#51607a;--accent:#0284c7}}
+  :root{--bg:#0b1120;--card:#111a2e;--card2:#0f172a;--border:#24324d;--text:#e5ecf8;--muted:#93a4c3;--accent:#38bdf8;--accent-bg:rgba(56,189,248,.14);--ok:#22c55e;--warn:#f59e0b;--danger:#ef4444}
+  @media (prefers-color-scheme: light){:root{--bg:#f4f7fb;--card:#ffffff;--card2:#eef3fa;--border:#d7e0ee;--text:#0f172a;--muted:#51607a;--accent:#0284c7;--accent-bg:rgba(2,132,199,.1)}}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding-bottom:76px}
-  header{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}
-  header h1{margin:0;font-size:17px;font-weight:650}
-  main{max-width:720px;margin:0 auto;padding:12px}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+  header{flex:0 0 auto;background:var(--card);border-bottom:1px solid var(--border);padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+  header h1{margin:0;font-size:16px;font-weight:650}
+  main{flex:1 1 auto;overflow:auto;width:100%;max-width:860px;margin:0 auto;padding:12px 12px 84px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px}
+  .card.warn{border-color:rgba(245,158,11,.5);background:rgba(245,158,11,.08)}
+  .card.ok{border-color:rgba(34,197,94,.45);background:rgba(34,197,94,.08)}
   .row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
   .muted{color:var(--muted);font-size:13px}
-  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;color:var(--accent)}
+  code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+  code{background:var(--card2);border:1px solid var(--border);padding:1px 5px;border-radius:5px}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:var(--accent-bg);color:var(--accent)}
   .badge.ok{background:rgba(34,197,94,.16);color:var(--ok)}
   .badge.warn{background:rgba(245,158,11,.18);color:var(--warn)}
   .badge.danger{background:rgba(239,68,68,.18);color:var(--danger)}
-  button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer}
+  button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:8px 13px;font-size:13px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.55;cursor:not-allowed}
   button.ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
   button.danger{background:var(--danger)}
   button.ok{background:var(--ok)}
-  input,textarea,select{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:inherit;margin-top:6px;margin-bottom:10px}
-  nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--border);display:flex;justify-content:space-around;padding:8px 4px calc(8px + env(safe-area-inset-bottom))}
+  input,textarea,select{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:inherit;margin-top:6px;margin-bottom:8px}
+  nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--border);display:flex;justify-content:space-around;padding:8px 4px calc(8px + env(safe-area-inset-bottom));z-index:20}
   nav button{background:transparent;color:var(--muted);font-size:12px;padding:6px 10px}
   nav button.active{color:var(--accent)}
   .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
   .stat strong{display:block;font-size:22px}
   .hidden{display:none!important}
+  .chat-list{display:flex;flex-direction:column;gap:10px;margin-bottom:12px}
+  .msg{padding:11px 13px;border-radius:14px;border:1px solid var(--border);white-space:pre-wrap;word-break:break-word}
+  .msg.user{align-self:flex-end;max-width:88%;background:var(--accent-bg);border-color:rgba(56,189,248,.35)}
+  .msg.assistant{align-self:flex-start;max-width:94%;background:var(--card)}
+  .msg.error{align-self:stretch;background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.45)}
+  .msg-meta{font-size:11px;color:var(--muted);margin-bottom:4px;display:flex;justify-content:space-between;gap:8px}
+  details.reason{margin-top:8px;padding:6px 8px;border-radius:8px;background:var(--card2);border:1px solid var(--border)}
+  details.reason summary{cursor:pointer;font-size:12px;color:var(--muted)}
+  .composer{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:10px}
+  .composer textarea{margin:0 0 8px;resize:vertical}
+  iframe.dsh-frame{width:100%;height:70vh;border:1px solid var(--border);border-radius:12px;background:#fff}
 </style>
 </head>
 <body>
 <header>
-  <h1>${safeTitle}</h1>
+  <div class="row" style="gap:8px">
+    <h1>${safeTitle}</h1>
+    <span class="badge">native dsh</span>
+  </div>
   <span id="conn" class="badge warn">Offline</span>
 </header>
 <main>
-  <section id="auth" class="card">
+  <section id="auth" class="card"${authSectionStyle}>
     <h2 style="margin:0 0 6px;font-size:16px">Pairing Token</h2>
     <p class="muted" style="margin:0 0 8px">Token aus Orca Desktop (DSH Orchestrator → Cockpit) eingeben.</p>
     <input id="tok" type="password" placeholder="Pairing Token" autocomplete="off">
     <button id="saveTok">Verbinden</button>
     <p id="authErr" class="muted" style="color:var(--danger)"></p>
   </section>
-  <section id="app" class="hidden">
-    <div id="tab-home"></div>
+  <section id="app"${appSectionClass}>
+    <div id="tab-chat"></div>
+    <div id="tab-web" class="hidden"></div>
+    <div id="tab-home" class="hidden"></div>
     <div id="tab-ext" class="hidden"></div>
     <div id="tab-ideas" class="hidden"></div>
-    <div id="tab-dispatch" class="hidden"></div>
   </section>
 </main>
-<nav id="nav" class="hidden">
-  <button data-tab="home" class="active">Status</button>
+<nav id="nav"${navSectionClass}>
+  <button data-tab="chat" class="active">DSH Chat</button>
+  <button data-tab="web">DSH Web</button>
+  <button data-tab="home">Status</button>
   <button data-tab="ext">Freigaben</button>
   <button data-tab="ideas">Ideen</button>
-  <button data-tab="dispatch">Dispatch</button>
 </nav>
 <script>
 (() => {
+  // Safe localStorage wrapper so strict cross-origin iframes never throw SecurityError.
+  const store = (() => {
+    const mem = Object.create(null);
+    try {
+      window.localStorage.getItem('__dsh_probe');
+      return window.localStorage;
+    } catch {
+      return {
+        getItem: (k) => (k in mem ? mem[k] : null),
+        setItem: (k, v) => { mem[k] = String(v); },
+        removeItem: (k) => { delete mem[k]; }
+      };
+    }
+  })();
+
+  window.addEventListener('error', (e) => {
+    const el = document.getElementById('authErr');
+    if (el && e?.message) el.textContent = 'UI-Fehler: ' + e.message;
+  });
+
   const qs = new URLSearchParams(location.search);
-  let token = qs.get('token') || localStorage.getItem('dsh_tok') || '';
-  if (qs.get('token')) { localStorage.setItem('dsh_tok', token); history.replaceState(null,'',location.pathname); }
+  const previewTok = ${previewTokExpr};
+  let token = previewTok || qs.get('token') || store.getItem('dsh_tok') || '';
+  if (previewTok) {
+    store.setItem('dsh_tok', previewTok);
+  } else if (qs.get('token')) {
+    store.setItem('dsh_tok', token);
+    try { history.replaceState(null, '', location.pathname); } catch {}
+  }
+
   let state = null;
+  let chat = null;
   let es = null;
+  let activeTab = 'chat';
+  let chatDraft = '';
+
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  async function api(path, opts={}) {
-    const res = await fetch(path, { ...opts, headers: { 'content-type':'application/json', 'authorization':'Bearer '+token, ...(opts.headers||{}) } });
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: {
+        'content-type': 'application/json',
+        'authorization': 'Bearer ' + token,
+        ...(opts.headers || {})
+      }
+    });
     if (res.status === 401) { disconnect('Ungültiger Token'); throw new Error('unauthorized'); }
     return res.json();
   }
+
   function disconnect(msg) {
     if (es) { es.close(); es = null; }
     $('conn').textContent = 'Offline'; $('conn').className = 'badge warn';
     $('app').classList.add('hidden'); $('nav').classList.add('hidden'); $('auth').classList.remove('hidden');
     $('authErr').textContent = msg || '';
   }
+
+  function renderChat() {
+    const c = chat || state?.chat || {
+      sessionId: null, messages: [], busy: false,
+      nodeCompatible: false, requiredNodeRange: '^24.22.3 || >=26.13.1',
+      dshFound: false, npxFound: false, webRunning: false, webUrl: null
+    };
+
+    const banner = !c.dshFound
+      ? '<div class="card warn"><div class="row"><strong>Nativer dsh-CLI nicht gefunden</strong><span class="badge warn">Setup nötig</span></div>' +
+        '<p class="muted" style="margin:6px 0">Dieser Chat spricht ausschließlich mit dem <strong>echten</strong> DeepSeek Harness (keine Fake-Antworten).</p>' +
+        '<div class="muted">Installieren &amp; starten: <code>npm i -g @deepseek-ai/dsh</code> oder <code>npx @deepseek-ai/dsh web</code>' +
+        (c.nodeCompatible ? '' : '<br>Node-Hinweis: benötigt <code>' + esc(c.requiredNodeRange) + '</code>.') +
+        '</div></div>'
+      : c.webRunning
+        ? '<div class="card ok"><div class="row"><div><strong>Nativer DSH Web Chat läuft</strong><div class="muted">' + esc(c.webUrl || '/dsh/') + '</div></div>' +
+          '<button id="openWebTab" class="ok">DSH Web öffnen</button></div></div>'
+        : '<div class="card"><div class="row"><div><strong>Nativer dsh-CLI erkannt</strong><div class="muted">Starte die komplette DeepSeek Harness Web UI oder schreibe direkt unten via <code>dsh --profile headless --json</code>.</div></div>' +
+          '<button id="launchWebBtn">DSH Web starten</button></div></div>';
+
+    const msgs = (c.messages || []).length
+      ? (c.messages || []).map((m) =>
+          '<div class="msg ' + esc(m.role) + '">' +
+          '<div class="msg-meta"><span>' + (m.role === 'user' ? 'Du' : m.role === 'error' ? 'DSH Hinweis / Fehler' : 'DeepSeek Harness') + '</span>' +
+          (m.sessionId ? '<span>' + esc(String(m.sessionId).slice(0, 18)) + '</span>' : '') + '</div>' +
+          '<div>' + esc(m.text) + '</div>' +
+          (m.reasoning ? '<details class="reason"><summary>Reasoning</summary><pre style="margin:6px 0 0;white-space:pre-wrap">' + esc(m.reasoning) + '</pre></details>' : '') +
+          '</div>'
+        ).join('')
+      : '<div class="card muted">Noch keine Nachrichten in dieser DSH-Session. Stelle eine Aufgabe — sie geht direkt an <code>dsh --profile headless --json</code> (oder starte die volle Web UI im Tab <strong>DSH Web</strong>).</div>';
+
+    $('tab-chat').innerHTML =
+      banner +
+      '<div class="row" style="margin-bottom:8px">' +
+        '<span class="muted">Session: <code>' + esc(c.sessionId || 'neu') + '</code></span>' +
+        '<div class="row" style="gap:6px"><button id="resetChatBtn" class="ghost">Neue Session</button></div>' +
+      '</div>' +
+      '<div class="chat-list">' + msgs + '</div>' +
+      '<div class="composer">' +
+        '<textarea id="chatInput" rows="3" placeholder="Nachricht an DeepSeek Harness… (Strg/Cmd+Enter zum Senden)">' + esc(chatDraft) + '</textarea>' +
+        '<div class="row">' +
+          '<span class="muted">' + (c.busy ? 'DSH arbeitet…' : 'Echter nativer dsh-Prozess') + '</span>' +
+          '<button id="chatSendBtn"' + (c.busy ? ' disabled' : '') + '>' + (c.busy ? 'Läuft…' : 'Senden') + '</button>' +
+        '</div>' +
+      '</div>';
+
+    const input = $('chatInput');
+    if (input) {
+      input.oninput = () => { chatDraft = input.value; };
+      input.onkeydown = (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          $('chatSendBtn')?.click();
+        }
+      };
+    }
+    if ($('openWebTab')) $('openWebTab').onclick = () => switchTab('web');
+    if ($('launchWebBtn')) $('launchWebBtn').onclick = async () => {
+      $('launchWebBtn').disabled = true;
+      try {
+        await api('/api/dsh-web/open', { method: 'POST' });
+        await load();
+        switchTab('web');
+      } finally {
+        if ($('launchWebBtn')) $('launchWebBtn').disabled = false;
+      }
+    };
+    if ($('resetChatBtn')) $('resetChatBtn').onclick = async () => {
+      chat = await api('/api/chat/reset', { method: 'POST' });
+      renderChat();
+    };
+    if ($('chatSendBtn')) $('chatSendBtn').onclick = async () => {
+      const prompt = (input?.value || chatDraft).trim();
+      if (!prompt) return;
+      chatDraft = '';
+      if (input) input.value = '';
+      $('chatSendBtn').disabled = true;
+      $('chatSendBtn').textContent = 'Läuft…';
+      try {
+        chat = await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ prompt }) });
+        renderChat();
+      } catch (err) {
+        if (chat) renderChat();
+        $('authErr').textContent = err?.message || String(err);
+      }
+    };
+  }
+
+  function renderWebTab() {
+    const c = chat || state?.chat || {};
+    if (c.webRunning && c.webUrl) {
+      $('tab-web').innerHTML =
+        '<div class="card ok"><div class="row"><div><strong>Nativer DSH Web Chat aktiv</strong><div class="muted">Reverse-Proxy: <code>/dsh/</code> · Quelle: <code>' + esc(c.webUrl) + '</code></div></div>' +
+        '<div class="row" style="gap:6px"><a href="/dsh/" target="_blank" rel="noopener" style="color:var(--accent);font-size:13px">In Tab öffnen ↗</a>' +
+        '<button id="stopWebBtn" class="ghost">Stoppen</button></div></div></div>' +
+        '<iframe class="dsh-frame" src="/dsh/" title="DeepSeek Harness Web UI"></iframe>';
+      if ($('stopWebBtn')) $('stopWebBtn').onclick = async () => {
+        await api('/api/profiles/web/stop', { method: 'POST' });
+        await load();
+      };
+    } else {
+      $('tab-web').innerHTML =
+        '<div class="card"><h3 style="margin:0 0 6px">Native DeepSeek Harness Web UI</h3>' +
+        '<p class="muted">Bindet das offizielle <code>dsh --profile web</code> (Chat, Agent Teams, Settings → Models, Workspace-Auswahl, Plugins) live über den Reverse-Proxy <code>/dsh/</code> ein.</p>' +
+        (c.dshFound
+          ? '<button id="startWebBtn">dsh --profile web starten</button>'
+          : '<div class="card warn" style="margin:10px 0 0"><strong>dsh CLI fehlt in dieser Umgebung</strong><p class="muted" style="margin:6px 0 0">Ausführen auf deinem Rechner (Node <code>' + esc(c.requiredNodeRange || '^24.22.3 || >=26.13.1') + '</code>):<br><code>npx @deepseek-ai/dsh web</code></p></div>') +
+        '</div>';
+      if ($('startWebBtn')) $('startWebBtn').onclick = async () => {
+        $('startWebBtn').disabled = true;
+        await api('/api/dsh-web/open', { method: 'POST' });
+        await load();
+      };
+    }
+  }
+
   function render() {
     if (!state) return;
+    renderChat();
+    renderWebTab();
+
     const pending = (state.extensions||[]).filter(e => e.status === 'pending_approval' || e.status === 'draft');
     const active = (state.extensions||[]).filter(e => e.status === 'active');
     const running = (state.runtime?.profiles||[]).filter(p => p.running);
@@ -207,7 +487,7 @@ function renderMobileHtml({ title }) {
       '<div class="card stat"><span class="muted">DSH Hosts</span><strong>'+running.length+'</strong></div></div>' +
       '<div class="card"><h3 style="margin:0 0 8px">DSH Profile</h3>' +
       ((state.runtime?.profiles||[]).map(p =>
-        '<div class="row" style="padding:6px 0;border-top:1px solid var(--border)"><div><strong>'+esc(p.name)+'</strong><div class="muted">'+(p.url?esc(p.url):'Bereit')+'</div></div>' +
+        '<div class="row" style="padding:6px 0;border-top:1px solid var(--border)"><div><strong>'+esc(p.name)+'</strong><div class="muted">'+(p.url?esc(p.url):p.lastError?esc(p.lastError):'Bereit')+'</div></div>' +
         '<button data-prof="'+esc(p.name)+'" data-act="'+(p.running?'stop':'start')+'" class="'+(p.running?'ghost':'')+'">'+(p.running?'Stop':'Start')+'</button></div>'
       ).join('') || '<p class="muted">Keine Profile gefunden.</p>') + '</div>' +
       '<div class="card"><h3 style="margin:0 0 8px">Aktive Agents</h3>' +
@@ -233,14 +513,6 @@ function renderMobileHtml({ title }) {
       '<button id="sendIdea">Idee speichern</button></div>' +
       (state.ideas||[]).map(i => '<div class="card"><div class="row"><strong>'+esc(i.title)+'</strong><span class="badge">'+esc(i.status)+'</span></div><p class="muted">'+esc(i.instruction)+'</p></div>').join('');
 
-    const wsOpts = (state.workspaces||[]).map(w => '<option value="'+esc(w.id)+'">'+esc(w.name)+'</option>').join('');
-    $('tab-dispatch').innerHTML =
-      '<div class="card"><h3 style="margin:0 0 6px">Aufgabe an Agent senden</h3>' +
-      '<select id="dispWs">'+wsOpts+'</select>' +
-      '<input id="dispAgent" value="dsh" placeholder="Agent ID (z.B. dsh, claude, codex)">' +
-      '<textarea id="dispPrompt" rows="4" placeholder="Anweisung…"></textarea>' +
-      '<button id="sendDisp">Starten</button></div>';
-
     document.querySelectorAll('[data-prof]').forEach(btn => btn.onclick = async () => {
       await api('/api/profiles/'+encodeURIComponent(btn.dataset.prof)+'/'+btn.dataset.act, { method:'POST' });
       await load();
@@ -255,30 +527,30 @@ function renderMobileHtml({ title }) {
       await api('/api/ideas', { method:'POST', body: JSON.stringify({ title, instruction, kind: $('ideaKind').value, source: 'mobile' }) });
       await load();
     };
-    if ($('sendDisp')) $('sendDisp').onclick = async () => {
-      const prompt = $('dispPrompt').value.trim(); if (!prompt) return;
-      await api('/api/dispatch', { method:'POST', body: JSON.stringify({ mode:'existing', workspaceId: $('dispWs').value, agent: $('dispAgent').value.trim()||'dsh', prompt }) });
-      $('dispPrompt').value = '';
-      await load();
-    };
   }
+
+  function switchTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    ['chat','web','home','ext','ideas'].forEach(t => $('tab-'+t).classList.toggle('hidden', t !== tab));
+  }
+
   async function load() {
     state = await api('/api/status');
+    try { chat = await api('/api/chat/history'); } catch { chat = state.chat || null; }
     $('conn').textContent = 'Live'; $('conn').className = 'badge ok';
     $('auth').classList.add('hidden'); $('app').classList.remove('hidden'); $('nav').classList.remove('hidden');
     render();
+    switchTab(activeTab);
     if (!es) {
       es = new EventSource('/api/events?token=' + encodeURIComponent(token));
       es.onmessage = () => { load().catch(() => {}); };
       es.onerror = () => { $('conn').textContent = 'Reconnect'; $('conn').className = 'badge warn'; };
     }
   }
-  $('saveTok').onclick = () => { token = $('tok').value.trim(); localStorage.setItem('dsh_tok', token); load().catch(() => {}); };
-  document.querySelectorAll('nav button').forEach(btn => btn.onclick = () => {
-    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    ['home','ext','ideas','dispatch'].forEach(t => $('tab-'+t).classList.toggle('hidden', t !== btn.dataset.tab));
-  });
+
+  $('saveTok').onclick = () => { token = $('tok').value.trim(); store.setItem('dsh_tok', token); load().catch(() => {}); };
+  document.querySelectorAll('nav button').forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
   if (token) load().catch(() => {});
 })();
 </script>
@@ -390,7 +662,8 @@ async function handleMcp(req, res, handlers) {
 }
 
 /**
- * Creates a controllable mobile/Android web companion HTTP server.
+ * Creates a controllable mobile/Android web companion HTTP server with native DSH Chat UI
+ * and `/dsh/` HTTP + WebSocket reverse proxy to the real `dsh --profile web` server.
  */
 export function createMobileServer(handlers) {
   /** @type {http.Server | null} */
@@ -400,6 +673,8 @@ export function createMobileServer(handlers) {
   let host = DEFAULT_MOBILE_HOST
   let port = DEFAULT_MOBILE_PORT
   let token = generatePairingToken()
+  let allowIframe = false
+  let previewToken = null
   let lastError = null
   let actualPort = port
 
@@ -427,12 +702,24 @@ export function createMobileServer(handlers) {
     }
   }
 
+  async function resolveDshWebUrl() {
+    if (typeof handlers.getDshWebUrl !== 'function') return null
+    try {
+      return await handlers.getDshWebUrl()
+    } catch {
+      return null
+    }
+  }
+
   async function start(opts = {}) {
     if (opts.token) token = String(opts.token)
     if (opts.host) host = opts.host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'
     if (typeof opts.port === 'number' && opts.port >= 0 && opts.port <= 65535) {
       port = opts.port
     }
+    allowIframe = Boolean(opts.allowIframe)
+    previewToken = opts.previewToken ? String(opts.previewToken) : null
+
     if (server?.listening) {
       return status()
     }
@@ -443,14 +730,37 @@ export function createMobileServer(handlers) {
         const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`)
         const pathname = reqUrl.pathname
 
+        if (pathname === '/favicon.ico') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+
+        if (pathname === '/' && req.method === 'HEAD') {
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store'
+          })
+          res.end()
+          return
+        }
+
         if (pathname === '/' && req.method === 'GET') {
+          const cspParts = [
+            "default-src 'self'",
+            "script-src 'self' 'unsafe-inline'",
+            "style-src 'self' 'unsafe-inline'",
+            "connect-src 'self'",
+            "img-src 'self' data:",
+            "frame-src 'self'"
+          ]
+          if (!allowIframe) cspParts.push("frame-ancestors 'none'")
           res.writeHead(200, {
             'content-type': 'text/html; charset=utf-8',
             'cache-control': 'no-store',
-            'content-security-policy':
-              "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+            'content-security-policy': cspParts.join('; ')
           })
-          res.end(renderMobileHtml({ title: 'DSH Orchestrator' }))
+          res.end(renderMobileHtml({ title: 'DSH Orchestrator', previewToken }))
           return
         }
 
@@ -459,8 +769,21 @@ export function createMobileServer(handlers) {
           return
         }
 
+        // Reverse-proxy `/dsh/` -> running native `dsh --profile web` server (DSH handles its own session cookie/token).
+        if (pathname === '/dsh') {
+          res.writeHead(302, { location: '/dsh/' })
+          res.end()
+          return
+        }
+        if (pathname.startsWith('/dsh/')) {
+          const targetUrl = await resolveDshWebUrl()
+          proxyHttpToDshWeb(req, res, targetUrl)
+          return
+        }
+
         // All API, SSE and MCP endpoints require Bearer token authentication
-        if (!verifyToken(extractToken(req, reqUrl), token)) {
+        // (in explicit local preview mode with previewToken, allow direct same-origin preview access).
+        if (!previewToken && !verifyToken(extractToken(req, reqUrl), token)) {
           sendJson(res, 401, { error: 'unauthorized' })
           return
         }
@@ -484,6 +807,43 @@ export function createMobileServer(handlers) {
 
         if (pathname === '/api/status' && req.method === 'GET') {
           sendJson(res, 200, await handlers.getStatus())
+          return
+        }
+
+        if (pathname === '/api/chat/history' && req.method === 'GET') {
+          if (typeof handlers.getChatState === 'function') {
+            sendJson(res, 200, await handlers.getChatState())
+          } else {
+            sendJson(res, 200, { sessionId: null, messages: [], busy: false, dshFound: false })
+          }
+          return
+        }
+
+        if (pathname === '/api/chat/send' && req.method === 'POST') {
+          if (typeof handlers.sendChat !== 'function') {
+            sendJson(res, 501, { error: 'chat_not_configured' })
+            return
+          }
+          const body = await readJsonBody(req)
+          sendJson(res, 200, await handlers.sendChat(body))
+          return
+        }
+
+        if (pathname === '/api/chat/reset' && req.method === 'POST') {
+          if (typeof handlers.resetChat !== 'function') {
+            sendJson(res, 200, { sessionId: null, messages: [], busy: false })
+            return
+          }
+          sendJson(res, 200, await handlers.resetChat())
+          return
+        }
+
+        if (pathname === '/api/dsh-web/open' && req.method === 'POST') {
+          if (typeof handlers.ensureDshWeb === 'function') {
+            sendJson(res, 200, await handlers.ensureDshWeb())
+          } else {
+            sendJson(res, 200, await handlers.startProfile('web'))
+          }
           return
         }
 
@@ -528,6 +888,20 @@ export function createMobileServer(handlers) {
         sendJson(res, 404, { error: 'not_found' })
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+      }
+    })
+
+    server.on('upgrade', async (req, socket, head) => {
+      try {
+        const pathname = (req.url || '/').split('?')[0]
+        if (pathname.startsWith('/dsh/')) {
+          const targetUrl = await resolveDshWebUrl()
+          proxyWsToDshWeb(req, socket, head, targetUrl)
+          return
+        }
+        socket.destroy()
+      } catch {
+        socket.destroy()
       }
     })
 

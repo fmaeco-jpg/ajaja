@@ -129,7 +129,7 @@ export function createStore(orca) {
     async writeSharedSnapshot(extensionRoot, snapshot) {
       await fs.mkdir(extensionRoot, { recursive: true })
       const target = path.join(extensionRoot, 'state.json')
-      const tmp = `${target}.${process.pid}.tmp`
+      const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
       await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf8')
       await fs.rename(tmp, target)
       return target

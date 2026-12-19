@@ -9,7 +9,8 @@ export const loading = atom('loading', false)
 export const busyAction = atom<string | null>('busyAction', null)
 export const errorMsg = atom<string | null>('errorMsg', null)
 export const infoMsg = atom<string | null>('infoMsg', null)
-export const activeTab = atom('activeTab', 'cockpit', { persist: 'plugin' })
+export const activeTab = atom('activeTab', 'chat', { persist: 'plugin' })
+export const chatDraft = atom('chatDraft', '')
 
 // Form drafts (kept in keyed memory atoms so hot reload preserves them!)
 export const profileLogs = atom<{ profile: string; lines: string[]; logPath: string | null } | null>(

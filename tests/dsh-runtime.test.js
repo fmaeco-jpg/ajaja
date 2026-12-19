@@ -7,7 +7,9 @@ import {
   createRuntimeManager,
   findFatalError,
   inspectProfileDir,
+  isNodeCompatibleWithDsh,
   parseDshUrl,
+  runHeadlessChatTurn,
   scanProfiles,
   splitCommand,
   tmuxSessionName
@@ -106,6 +108,60 @@ test('createRuntimeManager spawns and stops a direct cross-platform process', as
     assert.equal(stopped, true)
   } finally {
     await manager.stopAll()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('isNodeCompatibleWithDsh enforces @deepseek-ai/dsh engines range', () => {
+  assert.equal(isNodeCompatibleWithDsh('v22.22.3'), false)
+  assert.equal(isNodeCompatibleWithDsh('v24.22.2'), false)
+  assert.equal(isNodeCompatibleWithDsh('v24.22.3'), true)
+  assert.equal(isNodeCompatibleWithDsh('v25.0.0'), false)
+  assert.equal(isNodeCompatibleWithDsh('v26.13.1'), true)
+})
+
+test('createRuntimeManager rejects Electron-reserved desktop profile', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-desk-'))
+  const manager = createRuntimeManager({ extensionRoot: tmp, dshBinary: 'dsh' })
+  try {
+    const res = await manager.start({ profile: 'desktop', workspaceId: 'ws-1', cwd: tmp })
+    assert.equal(res.running, false)
+    assert.match(res.lastError ?? '', /Electron app/i)
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('runHeadlessChatTurn speaks NDJSON over stdin/stdout with session resume', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-chat-'))
+  const fakeDsh = path.join(tmp, 'fake-dsh')
+  try {
+    await fs.writeFile(
+      fakeDsh,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('0.3.0-test'); process.exit(0); }
+const sidIdx = args.indexOf('--session-id');
+const sid = sidIdx >= 0 ? args[sidIdx + 1] : 'session-test-42';
+const prompt = fs.readFileSync(0, 'utf8').trim();
+console.error('dsh: reasoning: thinking about ' + prompt);
+console.log(JSON.stringify({ type: 'session', sessionId: sid }));
+console.log(JSON.stringify({ type: 'text_delta', delta: 'Echo: ' + prompt }));
+`,
+      { mode: 0o755 }
+    )
+    const turn = await runHeadlessChatTurn({
+      prompt: 'Hallo DSH',
+      cwd: tmp,
+      dshBinary: fakeDsh,
+      allowNpx: false
+    })
+    assert.equal(turn.ok, true)
+    assert.equal(turn.sessionId, 'session-test-42')
+    assert.equal(turn.answer, 'Echo: Hallo DSH')
+    assert.match(turn.reasoning, /thinking about Hallo DSH/)
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true })
   }
 })
