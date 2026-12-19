@@ -1,0 +1,17 @@
+{
+  "name": "dsh-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-extending DeepSeek Harness (dsh) orchestrator & mobile-ready companion plugin for Orca.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "validate": "node scripts/validate-plugin.mjs",
+    "mcp": "node src/mcp/server.js",
+    "check": "npm run validate && npm test"
+  }
+}
